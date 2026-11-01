@@ -28,7 +28,7 @@ POST /api/receipt
   ├─ rusto/RTen OCR                 → { text }                (exists)
   ├─ mistral.rs (library mode)     → structured record        (new)
   ├─ embedding model               → vector                   (new)
-  ├─ vector store (brute force v1) → persisted                (new)
+  ├─ vector store (hnsw_rs)        → persisted                (new)
   └─ response { text, receipt }
 
 GET /api/search?q=...
@@ -78,18 +78,23 @@ GET /api/search?q=...
   stored; switching models requires re-embedding all records (vectors from
   different models are not comparable).
 
-## Component 3 — Vector store (brute force v1)
+## Component 3 — Vector store (hnsw_rs)
 
-- Store: vectors kept in memory in a plain `Vec<(ReceiptId, Vec<f32>)>`,
-  persisted after each write to a local flat file (`data/vectors.bin`; id +
-  f32 little-endian). Rebuilt on startup from that file.
-- Search: exact cosine similarity, top-k. Simple, exact, dependency-free.
+- Index: **hnsw_rs** (pure-Rust HNSW) — one vector per receipt, inserted
+  next to the binary as an in-process graph; no external service.
+- Search: approximate nearest neighbor, top-k cosine-like ordering
+  (hnsw_rs operates on raw distances; cosine is achieved by L2-normalizing
+  every vector before insertion, after which L2/inner-product order equals
+  cosine order).
+- Persistence: the graph is dumped to `data/vectors.hnsw` after each
+  receipt insert and reloaded on startup (hnsw_rs save/load); a fresh
+  install with no file starts with an empty index.
 - Record store: JSON-lines file (`data/receipts.jsonl`, one record per
   line) — pure Rust std file I/O, keeps the "no C anywhere" rule intact.
   Loaded on startup into an in-memory map keyed by receipt id.
-- **Upgrade path (documented, not built):** when scale demands it, swap the
-  cosine scan for `hnsw_rs`. The contract is only (dimension, id) — the
-  embedding layer and stored data are untouched by that change.
+- Safety net if hnsw_rs flakes in practice: the plain cosine scan over the
+  same vectors is ~30 lines and interchangeable (same dimension/id
+  contract) — swap back without touching anything else.
 
 ## API
 
@@ -117,6 +122,9 @@ GET /api/search?q=...
 
 ## What is explicitly out of scope
 
-- hnsw_rs integration (documented above, not built).
+- hnsw_rs is **in scope** and built in this iteration.
+
+## What is explicitly out of scope
+
 - Larger LLMs (7B+) — revisit if 3B extraction quality disappoints.
 - Re-ranking, filters (date/merchant range queries) — later.
