@@ -6,6 +6,11 @@
 </script>
 
 <svelte:head>
+	<title>Receipt Scanner</title>
+	<meta
+		name="description"
+		content="Scan receipts and extract merchant, date, line items and totals automatically."
+	/>
 </svelte:head>
 
 {@render children()}
