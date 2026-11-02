@@ -1,5 +1,5 @@
 use anyhow::Result;
-use mistralrs::{IsqBits, Model, ModelBuilder, TextMessageRole, TextMessages};
+use mistralrs::{IsqBits, Model, ModelBuilder, RequestBuilder, TextMessageRole, TextMessages};
 use std::sync::Arc;
 
 use crate::enhance::ReceiptFields;
@@ -56,9 +56,12 @@ impl MistralEngine {
     */
     pub async fn extract(&self, ocr_text: &str) -> Result<ReceiptFields> {
         let messages = |user: String| {
-            TextMessages::new()
-                .add_message(TextMessageRole::System, EXTRACTION_SYSTEM_PROMPT)
-                .add_message(TextMessageRole::User, user)
+            RequestBuilder::from(
+                TextMessages::new()
+                    .add_message(TextMessageRole::System, EXTRACTION_SYSTEM_PROMPT)
+                    .add_message(TextMessageRole::User, user),
+            )
+            .set_sampler_max_len(1024)
         };
         if let Ok(fields) =
             self.model.generate_structured::<ReceiptFields>(messages(ocr_text.to_owned())).await
