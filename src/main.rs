@@ -14,6 +14,61 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 pub mod engine;
+mod enhance;
+mod llm;
+
+#[cfg(test)]
+mod enhance_tests {
+    use crate::enhance::*;
+
+    #[test]
+    fn serializes_camel_case_with_nulls() {
+        let fields = ReceiptFields {
+            merchant: Some("AH".into()),
+            address: None,
+            date: None,
+            currency: Some("EUR".into()),
+            total: Some(5.25),
+            tax: None,
+            payment_method: Some("Maestro".into()),
+            items: vec![ReceiptItem { name: "AH Paracetamol".into(), qty: 1.0, price: 1.02 }],
+        };
+        let json = serde_json::to_string(&fields).unwrap();
+        assert!(json.contains("\"paymentMethod\":\"Maestro\""));
+        assert!(json.contains("\"tax\":null"));
+        assert!(json.contains("\"name\":\"AH Paracetamol\""));
+        let back: ReceiptFields = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.total, Some(5.25));
+    }
+
+    #[test]
+    fn summary_prefers_fields_falls_back_to_raw() {
+        let f = ReceiptFields {
+            merchant: Some("AH".into()),
+            address: None,
+            date: None,
+            currency: None,
+            total: Some(5.25),
+            tax: None,
+            payment_method: None,
+            items: vec![],
+        };
+        assert_eq!(summary_text(Some(&f), "ignored raw"), "AH | total 5.25");
+        assert_eq!(summary_text(None, "raw"), "raw");
+        // all-fields-empty falls back to raw text
+        let empty = ReceiptFields {
+            merchant: None,
+            address: None,
+            date: None,
+            currency: None,
+            total: None,
+            tax: None,
+            payment_method: None,
+            items: vec![],
+        };
+        assert_eq!(summary_text(Some(&empty), "raw receipt"), "raw receipt");
+    }
+}
 
 /// A reconstructed receipt: plain text with real line breaks and spacing.
 #[derive(Debug, serde::Serialize)]
