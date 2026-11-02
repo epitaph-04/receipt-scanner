@@ -38,7 +38,7 @@ impl OcrEngine {
         tokio::task::spawn_blocking(move || {
             let mut rusto = rusto;
             while let Some((image_bytes, reply)) = rx.blocking_recv() {
-                let result = run_ocr(&mut rusto, image_bytes);
+                let result = Self::run_ocr(&mut rusto, image_bytes);
                 let _ = reply.send(result);
             }
         });
@@ -54,27 +54,29 @@ impl OcrEngine {
             .map_err(|_| anyhow!("OCR engine worker is gone"))?;
         rx.await.map_err(|_| anyhow!("OCR engine worker is gone"))?
     }
-}
 
-fn run_ocr(rust: &mut RustO, image_bytes: Vec<u8>) -> Result<String> {
-    let result = rust.detect_text(
-        &ImageSource::Bytes(image_bytes),
-        &OcrRunOptions {
-            output: OutputGranularity::Spatial,
-            line_y_threshold: Some(0.5),
-            word_x_threshold: Some(0.4),
-            ..Default::default()
-        },
-    )?;
+    /// Static: `OcrEngine` only holds the mailbox, so inference runs on the
+    /// `&mut RustO` owned by the worker thread (see `new`).
+    fn run_ocr(rust: &mut RustO, image_bytes: Vec<u8>) -> Result<String> {
+        let result = rust.detect_text(
+            &ImageSource::Bytes(image_bytes),
+            &OcrRunOptions {
+                output: OutputGranularity::Spatial,
+                line_y_threshold: Some(0.5),
+                word_x_threshold: Some(0.4),
+                ..Default::default()
+            },
+        )?;
 
-    Ok(match result {
-        DetectTextResult::Spatial(text) => text,
-        DetectTextResult::Structured(items) => {
-            let mut t = String::new();
-            for item in items {
-                t.push_str(format!("{}\n", item.text).as_str());
+        Ok(match result {
+            DetectTextResult::Spatial(text) => text,
+            DetectTextResult::Structured(items) => {
+                let mut t = String::new();
+                for item in items {
+                    t.push_str(format!("{}\n", item.text).as_str());
+                }
+                t
             }
-            t
-        }
-    })
+        })
+    }
 }
