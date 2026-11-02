@@ -63,19 +63,36 @@ impl MistralEngine {
             )
             .set_sampler_max_len(1024)
         };
+        tracing::info!(chars = ocr_text.len(), "extraction: attempt 1 started");
+        let started = std::time::Instant::now();
         if let Ok(fields) =
             self.model.generate_structured::<ReceiptFields>(messages(ocr_text.to_owned())).await
         {
+            tracing::info!(
+                chars = ocr_text.len(),
+                elapsed = started.elapsed().as_secs_f32(),
+                "extraction: attempt 1 succeeded"
+            );
             return Ok(fields);
         }
         // First attempt failed (engine/generation error, not output format —
         // the schema constraint already prevents prose). One retry per spec.
-        tracing::warn!("llm extraction failed; retrying once");
-        self.model
+        tracing::warn!(
+            elapsed = started.elapsed().as_secs_f32(),
+            "extraction: attempt 1 failed; retrying once"
+        );
+        let retried = std::time::Instant::now();
+        let result = self
+            .model
             .generate_structured::<ReceiptFields>(messages(format!(
                 "{ocr_text}\n\nReturn only values that are actually printed on the receipt."
             )))
-            .await
-            .map_err(anyhow::Error::new)
+            .await;
+        tracing::info!(
+            elapsed = retried.elapsed().as_secs_f32(),
+            ok = result.is_ok(),
+            "extraction: attempt 2 (strict) finished"
+        );
+        result.map_err(anyhow::Error::new)
     }
 }

@@ -105,12 +105,15 @@ async fn main() -> Result<()> {
 
     // Fail fast: without the models the whole app has no purpose.
     let ocr = OcrEngine::new()?;
-    tracing::info!("loading extraction model…");
-    let started = std::time::Instant::now();
+    tracing::info!(model = "rusto ppocrv6-small", "pipeline: ocr engine ready");
+    tracing::info!(model = %std::env::var("EXTRACT_MODEL").unwrap_or_else(|_| "Qwen/Qwen3.5-0.8B (default)".into()), "pipeline: loading extraction model…");    let started = std::time::Instant::now();
     let llm = MistralEngine::new()
         .await
         .expect("failed to load extraction model (EXTRACT_MODEL)");
-    tracing::info!("extraction model ready in {:.1}s", started.elapsed().as_secs_f32());
+    tracing::info!(
+        elapsed = started.elapsed().as_secs_f32(),
+        "pipeline: extraction engine ready"
+    );
 
     let api_routes = Router::new()
         .route("/receipt", post(accept_form))
@@ -157,23 +160,35 @@ async fn accept_form(State(app): State<App>, mut multipart: Multipart) -> Result
     }
 
     let image = image.ok_or(StatusCode::BAD_REQUEST)?;
+    tracing::info!(bytes = image.len(), "pipeline: image collected");
+
+    let started = std::time::Instant::now();
     let text = process_receipt(&app.ocr, image).await.map_err(|e| {
         tracing::error!("receipt processing failed: {e:#}");
         StatusCode::UNPROCESSABLE_ENTITY
     })?;
+    tracing::info!(
+        lines = text.lines().count(),
+        elapsed = started.elapsed().as_secs_f32(),
+        "pipeline: ocr finished"
+    );
 
     // LLM extraction: null fields on failure, never an error — the raw
     // text below is still useful to the user. Engine gets one retry
     // internally before we give up on this response.
-    let started = std::time::Instant::now();
+    let extract_started = std::time::Instant::now();
     let fields = match app.llm.extract(&text).await {
         Ok(fields) => Some(fields),
         Err(e) => {
-            tracing::warn!("LLM extraction failed after retry: {e:#}");
+            tracing::warn!(error = %e, "pipeline: extraction failed after retry");
             None
         }
     };
-    tracing::info!("extraction finished in {:.1}s", started.elapsed().as_secs_f32());
+    tracing::info!(
+        ok = fields.is_some(),
+        elapsed = extract_started.elapsed().as_secs_f32(),
+        "pipeline: extraction finished"
+    );
 
     Ok(Json(ReceiptText { text, fields }))
 }
