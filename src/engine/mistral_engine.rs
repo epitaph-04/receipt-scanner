@@ -1,6 +1,6 @@
 use anyhow::{bail, Result};
 use mistralrs::{
-    Constraint, GgufModelBuilder, IsqBits, Model, ModelBuilder, RequestBuilder, StopTokens,
+    Constraint, IsqBits, Model, ModelBuilder, RequestBuilder, StopTokens,
     TextMessageRole, TextMessages,
 };
 use schemars::schema_for;
@@ -13,7 +13,7 @@ Default extraction model (spec choice: local 2-4B instruct, 4-bit ISQ).
 Overridable for experiments via the `EXTRACT_MODEL` env var — but note
 that a different model also needs prompt revalidation (see below).
 */
-pub const DEFAULT_EXTRACT_MODEL: &str = "Qwen/Qwen3.5-0.8B";
+pub const DEFAULT_EXTRACT_MODEL: &str = "Qwen/Qwen3-0.6B";
 
 /**
 Hard cap on generated tokens for one extraction. Without it a
@@ -48,28 +48,13 @@ pub struct MistralEngine {
 
 impl MistralEngine {
     pub async fn new() -> Result<Self> {
-        let model = match std::env::var("EXTRACT_MODEL_GGUF") {
-            // "bartowski/Qwen_Qwen3-0.6B-GGUF:Qwen3-0.6B-Q4_K_M.gguf"
-            Ok(spec) => {
-                let (repo, file) = spec
-                    .split_once(':')
-                    .ok_or_else(|| anyhow::anyhow!("EXTRACT_MODEL_GGUF must be `<repo>:<gguf file>`"))?;
-                tracing::info!(repo, file, "loading GGUF extraction model");
-                GgufModelBuilder::new(repo, vec![file])
-                    .with_logging()
-                    .build()
-                    .await?
-            }
-            Err(_) => {
-                let model_id = std::env::var("EXTRACT_MODEL")
-                    .unwrap_or_else(|_| DEFAULT_EXTRACT_MODEL.into());
-                ModelBuilder::new(model_id)
-                    .with_auto_isq(IsqBits::Four)
-                    .with_logging()
-                    .build()
-                    .await?
-            }
-        };
+        let model_id = std::env::var("EXTRACT_MODEL")
+            .unwrap_or_else(|_| DEFAULT_EXTRACT_MODEL.into());
+        let model = ModelBuilder::new(model_id)
+            .with_auto_isq(IsqBits::Four)
+            .with_logging()
+            .build()
+            .await?;
         Ok(Self { model: Arc::new(model) })
     }
 
@@ -130,9 +115,15 @@ impl MistralEngine {
         // after the JSON object completed, generation ran on for 51 K
         // chars of special-token garbage instead of stopping.
         .enable_thinking(false)
-        // Stop at <|im_end|> (Qwen family EOS id, incl. the GGUF path
-        // whose metadata confirms 151645) instead of only at max_len.
-        .set_sampler_stop_toks(StopTokens::Ids(vec![151645]))
+        // Stop at <|im_end|> as a *sequence* rather than ids: the GGUF
+        // model emits the literal text of special tokens as normal
+        // pieces after the JSON object completes (observed 51 K chars of
+        // junk), so an Ids-based stop never fires. Seqs matches both
+        // the encoded token id (151645) and the literal substring.
+        .set_sampler_stop_toks(StopTokens::Seqs(vec![
+            "<|im_end|>".to_string(),
+            "<|endoftext|>".to_string(),
+        ]))
         .set_sampler_max_len(MAX_GENERATED_TOKENS);
 
         let response = self.model.send_chat_request(request).await?;
