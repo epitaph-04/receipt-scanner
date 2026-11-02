@@ -5,6 +5,13 @@ use std::sync::Arc;
 use crate::enhance::ReceiptFields;
 
 /**
+Default extraction model (spec choice: local 2-4B instruct, 4-bit ISQ).
+Overridable for experiments via the `EXTRACT_MODEL` env var — but note
+that a different model also needs prompt revalidation (see below).
+*/
+pub const DEFAULT_EXTRACT_MODEL: &str = "Qwen/Qwen2.5-3B-Instruct";
+
+/**
 System instructions for receipt extraction. The JSON *format* is enforced
 by the schema constraint on the request; this prompt only carries the
 extraction semantics (noise lines, product-name expansion, decimal comma,
@@ -29,7 +36,9 @@ pub struct MistralEngine {
 
 impl MistralEngine {
     pub async fn new() -> Result<Self> {
-        let model = ModelBuilder::new("Qwen/Qwen2.5-3B-Instruct")
+        let model_id = std::env::var("EXTRACT_MODEL")
+            .unwrap_or_else(|_| DEFAULT_EXTRACT_MODEL.into());
+        let model = ModelBuilder::new(model_id)
             .with_auto_isq(IsqBits::Four)
             .with_logging()
             .build()
