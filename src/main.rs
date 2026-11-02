@@ -5,6 +5,7 @@ use axum::{
     http::StatusCode,
     routing::post,
 };
+use engine::mistral_engine::MistralEngine;
 use engine::ocr_engine::OcrEngine;
 use std::env;
 use std::path::PathBuf;
@@ -15,6 +16,24 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 pub mod engine;
 mod enhance;
+
+/**
+App state shared by every request: the OCR actor and the LLM extraction
+engine, both loaded exactly once at startup.
+*/
+#[derive(Clone)]
+struct App {
+    ocr: OcrEngine,
+    llm: MistralEngine,
+}
+
+/// A scanned receipt: raw reconstructed text plus the LLM-extracted fields
+/// (null when extraction failed — the raw text is still served).
+#[derive(Debug, serde::Serialize)]
+pub struct ReceiptText {
+    pub text: String,
+    pub fields: Option<enhance::ReceiptFields>,
+}
 
 #[cfg(test)]
 mod enhance_tests {
@@ -69,12 +88,6 @@ mod enhance_tests {
     }
 }
 
-/// A reconstructed receipt: plain text with real line breaks and spacing.
-#[derive(Debug, serde::Serialize)]
-pub struct ReceiptText {
-    pub text: String,
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let public_dir = env::var("FRONTEND_DIR").unwrap_or_else(|_| "./build".to_string());
@@ -91,7 +104,13 @@ async fn main() -> Result<()> {
         .init();
 
     // Fail fast: without the models the whole app has no purpose.
-    let engine = OcrEngine::new()?;
+    let ocr = OcrEngine::new()?;
+    tracing::info!("loading extraction model…");
+    let started = std::time::Instant::now();
+    let llm = MistralEngine::new()
+        .await
+        .expect("failed to load extraction model (EXTRACT_MODEL)");
+    tracing::info!("extraction model ready in {:.1}s", started.elapsed().as_secs_f32());
 
     let api_routes = Router::new()
         .route("/receipt", post(accept_form))
@@ -106,7 +125,7 @@ async fn main() -> Result<()> {
         .fallback_service(
             ServeDir::new(frontend_path).not_found_service(ServeFile::new(index_html_path)),
         )
-        .with_state(engine);
+        .with_state(App { ocr, llm });
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
     tracing::debug!("listening on {}", listener.local_addr().unwrap());
@@ -114,10 +133,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn accept_form(
-    State(engine): State<OcrEngine>,
-    mut multipart: Multipart,
-) -> Result<Json<ReceiptText>, StatusCode> {
+async fn accept_form(State(app): State<App>, mut multipart: Multipart) -> Result<Json<ReceiptText>, StatusCode> {
     // Collect the first file-looking field; other fields are ignored.
     let mut image: Option<Vec<u8>> = None;
     while let Some(field) = multipart.next_field().await.map_err(|e| {
@@ -141,17 +157,30 @@ async fn accept_form(
     }
 
     let image = image.ok_or(StatusCode::BAD_REQUEST)?;
-    let receipt = process_receipt(&engine, image).await.map_err(|e| {
+    let text = process_receipt(&app.ocr, image).await.map_err(|e| {
         tracing::error!("receipt processing failed: {e:#}");
         StatusCode::UNPROCESSABLE_ENTITY
     })?;
 
-    Ok(Json(receipt))
+    // LLM extraction: null fields on failure, never an error — the raw
+    // text below is still useful to the user. Engine gets one retry
+    // internally before we give up on this response.
+    let started = std::time::Instant::now();
+    let fields = match app.llm.extract(&text).await {
+        Ok(fields) => Some(fields),
+        Err(e) => {
+            tracing::warn!("LLM extraction failed after retry: {e:#}");
+            None
+        }
+    };
+    tracing::info!("extraction finished in {:.1}s", started.elapsed().as_secs_f32());
+
+    Ok(Json(ReceiptText { text, fields }))
 }
 
-async fn process_receipt(ocr: &OcrEngine, image_bytes: Vec<u8>) -> Result<ReceiptText> {
+async fn process_receipt(ocr: &OcrEngine, image_bytes: Vec<u8>) -> Result<String> {
     // RTen inference is synchronous CPU work — run it on the blocking
     // thread pool so async workers stay responsive.
     let result = ocr.process(image_bytes).await?;
-    Ok(ReceiptText { text: result })
+    Ok(result)
 }

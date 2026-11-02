@@ -1,8 +1,25 @@
 <script lang="ts">
+	interface ReceiptItem {
+		name: string;
+		qty: number;
+		price: number;
+	}
+	interface ReceiptFields {
+		merchant: string | null;
+		address: string | null;
+		date: string | null;
+		currency: string | null;
+		total: number | null;
+		tax: number | null;
+		paymentMethod: string | null;
+		items: ReceiptItem[];
+	}
+
 	let {
 		text = null,
+		fields = null,
 		loading = false
-	}: { text?: string | null; loading?: boolean } = $props();
+	}: { text?: string | null; fields?: ReceiptFields | null; loading?: boolean } = $props();
 </script>
 
 <section
@@ -53,10 +70,58 @@
 				</p>
 			</div>
 
-		<!-- Scanned receipt text -->
+		<!-- Scanned receipt -->
 		{:else}
+			{#if fields}
+				<div
+					class="grid grid-cols-2 gap-x-6 gap-y-3 rounded-xl border border-slate-100 bg-slate-50/70 px-4 py-4 sm:grid-cols-4"
+				>
+					{#if fields.merchant}
+						<div>
+							<p class="text-[11px] font-medium tracking-wide uppercase text-slate-500">Merchant</p>
+							<p class="text-sm font-semibold text-slate-900">{fields.merchant}</p>
+						</div>
+					{/if}
+					{#if fields.date}
+						<div>
+							<p class="text-[11px] font-medium tracking-wide uppercase text-slate-500">Date</p>
+							<p class="text-sm text-slate-900">{fields.date}</p>
+						</div>
+					{/if}
+					{#if fields.total != null}
+						<div>
+							<p class="text-[11px] font-medium tracking-wide uppercase text-slate-500">Total</p>
+							<p class="text-sm font-semibold tabular-nums text-slate-900">
+								{fields.currency ?? ''} {fields.total.toFixed(2)}
+							</p>
+						</div>
+					{/if}
+					{#if fields.paymentMethod}
+						<div>
+							<p class="text-[11px] font-medium tracking-wide uppercase text-slate-500">Payment</p>
+							<p class="text-sm text-slate-900">{fields.paymentMethod}</p>
+						</div>
+					{/if}
+				</div>
+
+				{#if fields.items.length}
+					<ul
+						class="mt-4 divide-y divide-slate-200/70 rounded-xl border border-slate-100 bg-white px-4"
+					>
+						{#each fields.items as item (item.name)}
+							<li class="flex items-center justify-between py-1.5 text-sm">
+								<span class="min-w-0 truncate text-slate-700">{item.name} × {item.qty}</span>
+								<span class="shrink-0 tabular-nums text-slate-600">
+									{fields.currency ?? ''} {item.price.toFixed(2)}
+								</span>
+							</li>
+						{/each}
+					</ul>
+				{/if}
+			{/if}
+
 			<pre
-				class="max-h-96 overflow-auto rounded-xl border border-slate-100 bg-slate-50/70 px-4 py-4 font-mono text-[11px] leading-5 text-slate-800 whitespace-pre-wrap break-words"
+				class="mt-4 max-h-96 overflow-auto rounded-xl border border-slate-100 bg-slate-50/70 px-4 py-4 font-mono text-[11px] leading-5 text-slate-800 whitespace-pre-wrap break-words"
 			>{text}</pre>
 		{/if}
 	</div>

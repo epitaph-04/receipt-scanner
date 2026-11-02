@@ -9,7 +9,7 @@ Default extraction model (spec choice: local 2-4B instruct, 4-bit ISQ).
 Overridable for experiments via the `EXTRACT_MODEL` env var — but note
 that a different model also needs prompt revalidation (see below).
 */
-pub const DEFAULT_EXTRACT_MODEL: &str = "Qwen/Qwen2.5-3B-Instruct";
+pub const DEFAULT_EXTRACT_MODEL: &str = "Qwen/Qwen3.5-0.8B";
 
 /**
 System instructions for receipt extraction. The JSON *format* is enforced
@@ -20,7 +20,7 @@ ISO formats, null for unreadable fields).
 pub const EXTRACTION_SYSTEM_PROMPT: &str = r#"You are a receipt data extraction engine.
 You receive OCR text captured from a photographed store receipt.
 Lines that look like advertisements, posters, or store hours are noise: ignore them.
-Expand shorthand product names into their full names (e.g. "PARACETAM" -> "AH Paracetamol").
+Expand shorthand product names into their full names (e.g. "PARACETAM" -> "Paracetamol").
 Fix OCR artifacts in amounts (a European decimal comma must not become a thousands separator).
 Dates are ISO 8601; currency is ISO 4217. Use null for any field you cannot read."#;
 

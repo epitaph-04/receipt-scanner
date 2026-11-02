@@ -12,6 +12,23 @@
 	// Reserved slot for scan results — the reconstructed receipt text.
 	let receiptText = $state<string | null>(null);
 
+	interface ReceiptItem {
+		name: string;
+		qty: number;
+		price: number;
+	}
+	interface ReceiptFields {
+		merchant: string | null;
+		address: string | null;
+		date: string | null;
+		currency: string | null;
+		total: number | null;
+		tax: number | null;
+		paymentMethod: string | null;
+		items: ReceiptItem[];
+	}
+	let receiptFields = $state<ReceiptFields | null>(null);
+
 	function selectFile(file: File) {
 		if (!file.type.startsWith('image/')) {
 			statusKind = 'error';
@@ -53,11 +70,12 @@
 			});
 
 			if (response.ok) {
-				// Backend returns { text: string } — reconstructed receipt text.
+				// Backend returns { text: string, fields: object | null }.
 				const body = await response.json();
 				receiptText = body.text ?? null;
+				receiptFields = body.fields ?? null;
 				statusKind = 'success';
-				statusMessage = 'Receipt scanned — see recognized text below.';
+				statusMessage = 'Receipt scanned — see details below.';
 			} else {
 				statusKind = 'error';
 				statusMessage = (await response.text()) || `Upload failed (${response.status}).`;
@@ -191,7 +209,6 @@
 			{/if}
 		</form>
 
-		<!-- Reserved area: extracted receipt details -->
-		<ReceiptDetails text={receiptText} loading={isUploading} />
+		<ReceiptDetails text={receiptText} fields={receiptFields} loading={isUploading} />
 	</div>
 </main>
