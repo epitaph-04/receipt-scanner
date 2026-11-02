@@ -9,7 +9,7 @@ read from the OCR text rather than guessing. Serialized camelCase so the
 Rust field names match the frontend JSON exactly.
 */
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReceiptFields {
     #[serde(default)]
     pub merchant: Option<String>,
@@ -30,7 +30,7 @@ pub struct ReceiptFields {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReceiptItem {
     #[serde(default)]
     pub name: String,
@@ -38,6 +38,22 @@ pub struct ReceiptItem {
     pub qty: f64,
     #[serde(default)]
     pub price: f64,
+}
+
+/// Minimum usefulness bar: a receipt with no field set at all is an empty
+/// `{}` — treat that as extraction failure, not success (observed: the
+/// model emits a valid-but-empty object under schema constraint).
+impl ReceiptFields {
+    pub fn is_empty(&self) -> bool {
+        self.merchant.is_none()
+            && self.address.is_none()
+            && self.date.is_none()
+            && self.currency.is_none()
+            && self.total.is_none()
+            && self.tax.is_none()
+            && self.payment_method.is_none()
+            && self.items.is_empty()
+    }
 }
 
 /// Deterministic embedding input: a compact, structured summary when

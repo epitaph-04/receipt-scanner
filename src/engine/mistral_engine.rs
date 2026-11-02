@@ -1,6 +1,7 @@
 use anyhow::{bail, Result};
 use mistralrs::{
-    Constraint, IsqBits, Model, ModelBuilder, RequestBuilder, TextMessageRole, TextMessages,
+    Constraint, GgufModelBuilder, IsqBits, Model, ModelBuilder, RequestBuilder, StopTokens,
+    TextMessageRole, TextMessages,
 };
 use schemars::schema_for;
 use std::sync::Arc;
@@ -34,7 +35,7 @@ Lines that look like advertisements, posters, or store hours are noise: ignore t
 Expand shorthand product names into their full names (e.g. "PARACETAM" -> "Paracetamol").
 Fix OCR artifacts in amounts (a European decimal comma must not become a thousands separator).
 Dates are ISO 8601; currency is ISO 4217. Use null for any field you cannot read.
-Output compact single-line JSON with no repeating entries."#;
+Use ONLY the keys merchant, address, date, currency, total, tax, paymentMethod, items (item keys: name, qty, price). Never invent keys or values. Output compact single-line JSON with no repeating entries."#;
 
 /**
 Local LLM extraction engine (mistral.rs library mode: in-process,
@@ -47,13 +48,28 @@ pub struct MistralEngine {
 
 impl MistralEngine {
     pub async fn new() -> Result<Self> {
-        let model_id = std::env::var("EXTRACT_MODEL")
-            .unwrap_or_else(|_| DEFAULT_EXTRACT_MODEL.into());
-        let model = ModelBuilder::new(model_id)
-            .with_auto_isq(IsqBits::Four)
-            .with_logging()
-            .build()
-            .await?;
+        let model = match std::env::var("EXTRACT_MODEL_GGUF") {
+            // "bartowski/Qwen_Qwen3-0.6B-GGUF:Qwen3-0.6B-Q4_K_M.gguf"
+            Ok(spec) => {
+                let (repo, file) = spec
+                    .split_once(':')
+                    .ok_or_else(|| anyhow::anyhow!("EXTRACT_MODEL_GGUF must be `<repo>:<gguf file>`"))?;
+                tracing::info!(repo, file, "loading GGUF extraction model");
+                GgufModelBuilder::new(repo, vec![file])
+                    .with_logging()
+                    .build()
+                    .await?
+            }
+            Err(_) => {
+                let model_id = std::env::var("EXTRACT_MODEL")
+                    .unwrap_or_else(|_| DEFAULT_EXTRACT_MODEL.into());
+                ModelBuilder::new(model_id)
+                    .with_auto_isq(IsqBits::Four)
+                    .with_logging()
+                    .build()
+                    .await?
+            }
+        };
         Ok(Self { model: Arc::new(model) })
     }
 
@@ -110,6 +126,13 @@ impl MistralEngine {
                 .add_message(TextMessageRole::User, user),
         )
         .set_constraint(Constraint::JsonSchema(schema))
+        // Qwen3 family: keep the thinking channel off — observed:
+        // after the JSON object completed, generation ran on for 51 K
+        // chars of special-token garbage instead of stopping.
+        .enable_thinking(false)
+        // Stop at <|im_end|> (Qwen family EOS id, incl. the GGUF path
+        // whose metadata confirms 151645) instead of only at max_len.
+        .set_sampler_stop_toks(StopTokens::Ids(vec![151645]))
         .set_sampler_max_len(MAX_GENERATED_TOKENS);
 
         let response = self.model.send_chat_request(request).await?;
@@ -130,10 +153,69 @@ impl MistralEngine {
         // Truncated peek: enough to spot loops/verbosity, not flood the log.
         tracing::debug!(raw = %truncate(&content, 800), "extraction: raw model output");
 
-        serde_json::from_str::<ReceiptFields>(&content).map_err(|e| {
+        // The engine can emit trailing garbage after the JSON completes
+        // (special tokens etc.), so strict from_str fails with "trailing
+        // characters" even when the object itself is correct. Extract the
+        // first balanced {...} and parse only that.
+        let json = extract_first_object(&content)
+            .ok_or_else(|| anyhow::anyhow!("no JSON object found in output; raw starts with: {:?}", truncate(&content, 400)))?;
+
+        serde_json::from_str::<ReceiptFields>(&json).and_then(|f| {
+            if f.is_empty() {
+                // A valid-but-empty object is a failed extraction, not a
+                // success — observed: `{}` under schema constraint.
+                Err(serde::de::Error::custom(
+                    "model returned an empty object; no usable fields",
+                ))
+            } else {
+                tracing::info!(
+                    merchant = f.merchant.as_deref().unwrap_or("-"),
+                    total = f.total.unwrap_or(f64::NAN),
+                    items = f.items.len(),
+                    "extraction: fields ready"
+                );
+                Ok(f)
+            }
+        }).map_err(|e| {
             anyhow::anyhow!("parse failed: {e}; raw starts with: {:?}", truncate(&content, 400))
         })
     }
+}
+
+/**
+Extract the first balanced top-level JSON object from text (string literals
+and escapes respected). Returns the exact substring, without trailing junk
+the engine may have appended after the object completed.
+*/
+fn extract_first_object(text: &str) -> Option<&str> {
+    let start = text.find('{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, c) in text[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[start..=start + i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
