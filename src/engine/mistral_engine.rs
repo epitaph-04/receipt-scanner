@@ -1,0 +1,78 @@
+use anyhow::Result;
+use mistralrs::{IsqBits, Model, ModelBuilder, TextMessageRole, TextMessages};
+use std::sync::Arc;
+
+use crate::enhance::ReceiptFields;
+
+/**
+Default extraction model (spec choice: local 2-4B instruct, 4-bit ISQ).
+Overridable for experiments via the `EXTRACT_MODEL` env var — but note
+that a different model also needs prompt revalidation (see below).
+*/
+pub const DEFAULT_EXTRACT_MODEL: &str = "Qwen/Qwen2.5-3B-Instruct";
+
+/**
+System instructions for receipt extraction. The JSON *format* is enforced
+by the schema constraint on the request; this prompt only carries the
+extraction semantics (noise lines, product-name expansion, decimal comma,
+ISO formats, null for unreadable fields).
+*/
+pub const EXTRACTION_SYSTEM_PROMPT: &str = r#"You are a receipt data extraction engine.
+You receive OCR text captured from a photographed store receipt.
+Lines that look like advertisements, posters, or store hours are noise: ignore them.
+Expand shorthand product names into their full names (e.g. "PARACETAM" -> "AH Paracetamol").
+Fix OCR artifacts in amounts (a European decimal comma must not become a thousands separator).
+Dates are ISO 8601; currency is ISO 4217. Use null for any field you cannot read."#;
+
+/**
+Local LLM extraction engine (mistral.rs library mode: in-process,
+no server, no port). Model: Qwen2.5-3B-Instruct with 4-bit ISQ,
+downloaded to the HF cache on first load (~2 GB, one-time).
+*/
+#[derive(Clone)]
+pub struct MistralEngine {
+    model: Arc<Model>,
+}
+
+impl MistralEngine {
+    pub async fn new() -> Result<Self> {
+        let model_id = std::env::var("EXTRACT_MODEL")
+            .unwrap_or_else(|_| DEFAULT_EXTRACT_MODEL.into());
+        let model = ModelBuilder::new(model_id)
+            .with_auto_isq(IsqBits::Four)
+            .with_logging()
+            .build()
+            .await?;
+        Ok(Self { model: Arc::new(model) })
+    }
+
+    /**
+    Extract structured fields from OCR text.
+
+    Output is schema-constrained (`Constraint::JsonSchema` derived from
+    `ReceiptFields`), so the model cannot emit prose or fenced JSON; the
+    only failure modes are engine/generation errors, which get one retry
+    per the spec before surfacing to the caller.
+    */
+    pub async fn extract(&self, ocr_text: &str) -> Result<ReceiptFields> {
+        let messages = |user: String| {
+            TextMessages::new()
+                .add_message(TextMessageRole::System, EXTRACTION_SYSTEM_PROMPT)
+                .add_message(TextMessageRole::User, user)
+        };
+        if let Ok(fields) =
+            self.model.generate_structured::<ReceiptFields>(messages(ocr_text.to_owned())).await
+        {
+            return Ok(fields);
+        }
+        // First attempt failed (engine/generation error, not output format —
+        // the schema constraint already prevents prose). One retry per spec.
+        tracing::warn!("llm extraction failed; retrying once");
+        self.model
+            .generate_structured::<ReceiptFields>(messages(format!(
+                "{ocr_text}\n\nReturn only values that are actually printed on the receipt."
+            )))
+            .await
+            .map_err(anyhow::Error::new)
+    }
+}

@@ -15,7 +15,6 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 pub mod engine;
 mod enhance;
-mod llm;
 
 #[cfg(test)]
 mod enhance_tests {
