@@ -1,5 +1,8 @@
-use anyhow::Result;
-use mistralrs::{IsqBits, Model, ModelBuilder, RequestBuilder, TextMessageRole, TextMessages};
+use anyhow::{bail, Result};
+use mistralrs::{
+    Constraint, IsqBits, Model, ModelBuilder, RequestBuilder, TextMessageRole, TextMessages,
+};
+use schemars::schema_for;
 use std::sync::Arc;
 
 use crate::enhance::ReceiptFields;
@@ -12,6 +15,14 @@ that a different model also needs prompt revalidation (see below).
 pub const DEFAULT_EXTRACT_MODEL: &str = "Qwen/Qwen3.5-0.8B";
 
 /**
+Hard cap on generated tokens for one extraction. Without it a
+schema-constrained generation can loop the unbounded `items` array
+forever (observed: 4-bit model still burning the whole budget on
+repeats). Bounded = worst case FAILs fast instead of hanging.
+*/
+const MAX_GENERATED_TOKENS: usize = 4096;
+
+/**
 System instructions for receipt extraction. The JSON *format* is enforced
 by the schema constraint on the request; this prompt only carries the
 extraction semantics (noise lines, product-name expansion, decimal comma,
@@ -22,12 +33,12 @@ You receive OCR text captured from a photographed store receipt.
 Lines that look like advertisements, posters, or store hours are noise: ignore them.
 Expand shorthand product names into their full names (e.g. "PARACETAM" -> "Paracetamol").
 Fix OCR artifacts in amounts (a European decimal comma must not become a thousands separator).
-Dates are ISO 8601; currency is ISO 4217. Use null for any field you cannot read."#;
+Dates are ISO 8601; currency is ISO 4217. Use null for any field you cannot read.
+Output compact single-line JSON with no repeating entries."#;
 
 /**
 Local LLM extraction engine (mistral.rs library mode: in-process,
-no server, no port). Model: Qwen2.5-3B-Instruct with 4-bit ISQ,
-downloaded to the HF cache on first load (~2 GB, one-time).
+no server, no port).
 */
 #[derive(Clone)]
 pub struct MistralEngine {
@@ -49,50 +60,96 @@ impl MistralEngine {
     /**
     Extract structured fields from OCR text.
 
-    Output is schema-constrained (`Constraint::JsonSchema` derived from
-    `ReceiptFields`), so the model cannot emit prose or fenced JSON; the
-    only failure modes are engine/generation errors, which get one retry
-    per the spec before surfacing to the caller.
+    The JSON schema is derived from `ReceiptFields` (schemars) and enforced
+    by the engine's constraint decoder; this is the same machinery
+    `generate_structured` uses, but with a token cap and raw-output logging
+    so a bad generation is diagnosable instead of a bare parse error.
     */
     pub async fn extract(&self, ocr_text: &str) -> Result<ReceiptFields> {
-        let messages = |user: String| {
-            RequestBuilder::from(
-                TextMessages::new()
-                    .add_message(TextMessageRole::System, EXTRACTION_SYSTEM_PROMPT)
-                    .add_message(TextMessageRole::User, user),
-            )
-            .set_sampler_max_len(1024)
-        };
-        tracing::info!(chars = ocr_text.len(), "extraction: attempt 1 started");
+        let user = ocr_text.to_owned();
         let started = std::time::Instant::now();
-        if let Ok(fields) =
-            self.model.generate_structured::<ReceiptFields>(messages(ocr_text.to_owned())).await
-        {
-            tracing::info!(
-                chars = ocr_text.len(),
-                elapsed = started.elapsed().as_secs_f32(),
-                "extraction: attempt 1 succeeded"
-            );
-            return Ok(fields);
+        let attempt1 = self.structured_request(user.clone()).await;
+        match attempt1 {
+            Ok(fields) => {
+                tracing::info!(
+                    elapsed = started.elapsed().as_secs_f32(),
+                    "extraction: attempt 1 succeeded"
+                );
+                return Ok(fields);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    elapsed = started.elapsed().as_secs_f32(),
+                    error = %e,
+                    "extraction: attempt 1 failed; retrying once"
+                );
+            }
         }
-        // First attempt failed (engine/generation error, not output format —
-        // the schema constraint already prevents prose). One retry per spec.
-        tracing::warn!(
-            elapsed = started.elapsed().as_secs_f32(),
-            "extraction: attempt 1 failed; retrying once"
-        );
         let retried = std::time::Instant::now();
         let result = self
-            .model
-            .generate_structured::<ReceiptFields>(messages(format!(
-                "{ocr_text}\n\nReturn only values that are actually printed on the receipt."
-            )))
+            .structured_request(format!(
+                "{user}\n\nReturn only values that are actually printed on the receipt. Maximum one JSON entry per receipt line."
+            ))
             .await;
         tracing::info!(
             elapsed = retried.elapsed().as_secs_f32(),
             ok = result.is_ok(),
             "extraction: attempt 2 (strict) finished"
         );
-        result.map_err(anyhow::Error::new)
+        result
+    }
+
+    async fn structured_request(&self, user: String) -> Result<ReceiptFields> {
+        tracing::info!(chars = user.len(), "extraction: structured request started");
+        let started = std::time::Instant::now();
+        let schema = serde_json::to_value(schema_for!(ReceiptFields))?;
+
+        let request = RequestBuilder::from(
+            TextMessages::new()
+                .add_message(TextMessageRole::System, EXTRACTION_SYSTEM_PROMPT)
+                .add_message(TextMessageRole::User, user),
+        )
+        .set_constraint(Constraint::JsonSchema(schema))
+        .set_sampler_max_len(MAX_GENERATED_TOKENS);
+
+        let response = self.model.send_chat_request(request).await?;
+        tracing::info!(
+            elapsed = started.elapsed().as_secs_f32(),
+            "extraction: generation finished"
+        );
+
+        let content = response
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|c| c.message.content)
+            .unwrap_or_default();
+        if content.is_empty() {
+            bail!("generation returned empty content");
+        }
+        // Truncated peek: enough to spot loops/verbosity, not flood the log.
+        tracing::debug!(raw = %truncate(&content, 800), "extraction: raw model output");
+
+        serde_json::from_str::<ReceiptFields>(&content).map_err(|e| {
+            anyhow::anyhow!("parse failed: {e}; raw starts with: {:?}", truncate(&content, 400))
+        })
+    }
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    let mut end = 0;
+    let mut len = 0;
+    for c in text.chars() {
+        if len >= max_chars {
+            break;
+        }
+        end += c.len_utf8();
+        len += 1;
+    }
+    if end < text.len() {
+        let _ = &text[..end];
+        format!("{}…[{} more chars]", &text[..end], text.len() - end)
+    } else {
+        text.to_string()
     }
 }
