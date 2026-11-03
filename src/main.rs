@@ -5,7 +5,7 @@ use axum::{
     http::StatusCode,
     routing::post,
 };
-use engine::mistral_engine::MistralEngine;
+use engine::llm_engine::LlmEngine;
 use engine::ocr_engine::OcrEngine;
 use std::env;
 use std::path::PathBuf;
@@ -24,7 +24,7 @@ engine, both loaded exactly once at startup.
 #[derive(Clone)]
 struct App {
     ocr: OcrEngine,
-    llm: MistralEngine,
+    llm: LlmEngine,
 }
 
 /// A scanned receipt: raw reconstructed text plus the LLM-extracted fields
@@ -107,7 +107,7 @@ async fn main() -> Result<()> {
     let ocr = OcrEngine::new()?;
     tracing::info!(model = "rusto ppocrv6-small", "pipeline: ocr engine ready");
     tracing::info!(model = %std::env::var("EXTRACT_MODEL").unwrap_or_else(|_| "Qwen/Qwen3.5-0.8B (default)".into()), "pipeline: loading extraction model…");    let started = std::time::Instant::now();
-    let llm = MistralEngine::new()
+    let llm = LlmEngine::new()
         .await
         .expect("failed to load extraction model (EXTRACT_MODEL)");
     tracing::info!(

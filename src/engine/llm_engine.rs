@@ -1,9 +1,5 @@
-use anyhow::{bail, Result};
-use mistralrs::{
-    Constraint, IsqBits, Model, ModelBuilder, RequestBuilder, StopTokens,
-    TextMessageRole, TextMessages,
-};
-use schemars::schema_for;
+use anyhow::{Result};
+use mistralrs::{IsqBits, Model, ModelBuilder, PagedAttentionMetaBuilder, RequestBuilder, StopTokens, TextMessageRole, TextMessages};
 use std::sync::Arc;
 
 use crate::enhance::ReceiptFields;
@@ -42,17 +38,18 @@ Local LLM extraction engine (mistral.rs library mode: in-process,
 no server, no port).
 */
 #[derive(Clone)]
-pub struct MistralEngine {
+pub struct LlmEngine {
     model: Arc<Model>,
 }
 
-impl MistralEngine {
+impl LlmEngine {
     pub async fn new() -> Result<Self> {
         let model_id = std::env::var("EXTRACT_MODEL")
             .unwrap_or_else(|_| DEFAULT_EXTRACT_MODEL.into());
         let model = ModelBuilder::new(model_id)
             .with_auto_isq(IsqBits::Four)
             .with_logging()
+            .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
             .build()
             .await?;
         Ok(Self { model: Arc::new(model) })
@@ -103,18 +100,16 @@ impl MistralEngine {
     async fn structured_request(&self, user: String) -> Result<ReceiptFields> {
         tracing::info!(chars = user.len(), "extraction: structured request started");
         let started = std::time::Instant::now();
-        let schema = serde_json::to_value(schema_for!(ReceiptFields))?;
 
         let request = RequestBuilder::from(
             TextMessages::new()
                 .add_message(TextMessageRole::System, EXTRACTION_SYSTEM_PROMPT)
                 .add_message(TextMessageRole::User, user),
         )
-        .set_constraint(Constraint::JsonSchema(schema))
         // Qwen3 family: keep the thinking channel off — observed:
         // after the JSON object completed, generation ran on for 51 K
         // chars of special-token garbage instead of stopping.
-        .enable_thinking(false)
+        .enable_thinking(true)
         // Stop at <|im_end|> as a *sequence* rather than ids: the GGUF
         // model emits the literal text of special tokens as normal
         // pieces after the JSON object completes (observed 51 K chars of
@@ -126,103 +121,12 @@ impl MistralEngine {
         ]))
         .set_sampler_max_len(MAX_GENERATED_TOKENS);
 
-        let response = self.model.send_chat_request(request).await?;
+        let response = self.model.generate_structured::<ReceiptFields>(request).await?;
         tracing::info!(
             elapsed = started.elapsed().as_secs_f32(),
             "extraction: generation finished"
         );
 
-        let content = response
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message.content)
-            .unwrap_or_default();
-        if content.is_empty() {
-            bail!("generation returned empty content");
-        }
-        // Truncated peek: enough to spot loops/verbosity, not flood the log.
-        tracing::debug!(raw = %truncate(&content, 800), "extraction: raw model output");
-
-        // The engine can emit trailing garbage after the JSON completes
-        // (special tokens etc.), so strict from_str fails with "trailing
-        // characters" even when the object itself is correct. Extract the
-        // first balanced {...} and parse only that.
-        let json = extract_first_object(&content)
-            .ok_or_else(|| anyhow::anyhow!("no JSON object found in output; raw starts with: {:?}", truncate(&content, 400)))?;
-
-        serde_json::from_str::<ReceiptFields>(&json).and_then(|f| {
-            if f.is_empty() {
-                // A valid-but-empty object is a failed extraction, not a
-                // success — observed: `{}` under schema constraint.
-                Err(serde::de::Error::custom(
-                    "model returned an empty object; no usable fields",
-                ))
-            } else {
-                tracing::info!(
-                    merchant = f.merchant.as_deref().unwrap_or("-"),
-                    total = f.total.unwrap_or(f64::NAN),
-                    items = f.items.len(),
-                    "extraction: fields ready"
-                );
-                Ok(f)
-            }
-        }).map_err(|e| {
-            anyhow::anyhow!("parse failed: {e}; raw starts with: {:?}", truncate(&content, 400))
-        })
-    }
-}
-
-/**
-Extract the first balanced top-level JSON object from text (string literals
-and escapes respected). Returns the exact substring, without trailing junk
-the engine may have appended after the object completed.
-*/
-fn extract_first_object(text: &str) -> Option<&str> {
-    let start = text.find('{')?;
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (i, c) in text[start..].char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match c {
-            '"' => in_string = true,
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&text[start..=start + i]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn truncate(text: &str, max_chars: usize) -> String {
-    let mut end = 0;
-    let mut len = 0;
-    for c in text.chars() {
-        if len >= max_chars {
-            break;
-        }
-        end += c.len_utf8();
-        len += 1;
-    }
-    if end < text.len() {
-        let _ = &text[..end];
-        format!("{}…[{} more chars]", &text[..end], text.len() - end)
-    } else {
-        text.to_string()
+        Ok(response)
     }
 }
